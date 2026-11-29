@@ -1,14 +1,16 @@
 use crate::{settings_content::SettingsContent, settings_store::SettingsStore};
+use anyhow::Context as _;
 use collections::HashSet;
 use fs::{Fs, PathEventKind};
 use futures::{StreamExt, channel::mpsc};
 use gpui::{App, BackgroundExecutor, ReadGlobal};
 use std::{path::PathBuf, sync::Arc, time::Duration};
+use util::ResultExt as _;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fs::FakeFs;
+    use fs::{FakeFs, RealFs, RemoveOptions, fs_watcher::poll_interval};
 
     use gpui::TestAppContext;
     use serde_json::json;
@@ -93,9 +95,69 @@ mod tests {
         fs.insert_file(&target_settings_path, b"B".to_vec()).await;
         assert_eq!(rx.next().await.as_deref(), Some("B"));
     }
+
+    #[gpui::test]
+    async fn test_watch_config_file_hears_each_replace(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let fs = RealFs::new(None, cx.executor());
+        let tree = util::test::TempTree::new(json!({ "settings.json": "A" }));
+        let settings_path = tree.path().join("settings.json");
+        if fs.requires_poll_watcher(&settings_path) {
+            return;
+        }
+
+        let (mut rx, _task) =
+            watch_config_file(&cx.background_executor, fs.clone(), settings_path.clone());
+        assert_eq!(rx.next().await.as_deref(), Some("A"));
+
+        for (previous, text) in [("A", "B"), ("B", "C"), ("C", "D")] {
+            fs.atomic_write(settings_path.clone(), text.to_string())
+                .await
+                .unwrap();
+            let mut heard = rx.next().await;
+            while heard.as_deref() == Some(previous) {
+                heard = rx.next().await;
+            }
+            assert_eq!(heard.as_deref(), Some(text));
+        }
+
+        let (mut removal, _removal_watcher) = fs.watch(&settings_path, Duration::ZERO).await;
+        fs.remove_file(&settings_path, RemoveOptions::default())
+            .await
+            .unwrap();
+        removal.next().await;
+        cx.executor().advance_clock(Duration::from_millis(100));
+        fs.atomic_write(settings_path.clone(), "E".to_string())
+            .await
+            .unwrap();
+        cx.executor().advance_clock(poll_interval());
+        let mut heard = rx.next().await;
+        while heard.as_deref() == Some("D") {
+            heard = rx.next().await;
+        }
+        assert_eq!(heard.as_deref(), Some("E"));
+    }
 }
 
 pub const EMPTY_THEME_NAME: &str = "empty-theme";
+
+pub fn settings_write_lock_path() -> PathBuf {
+    paths::settings_sync_state_dir().join("write.lock")
+}
+
+pub async fn lock_settings_write(fs: &dyn Fs) -> anyhow::Result<fs::FileLock> {
+    let lock_path = settings_write_lock_path();
+    if let Some(parent) = lock_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs.create_dir(parent)
+            .await
+            .with_context(|| format!("creating {parent:?}"))?;
+    }
+    fs.lock_file(&lock_path, fs::FileLockKind::Exclusive)
+        .await
+        .with_context(|| format!("locking {lock_path:?}"))
+}
 
 /// Settings for visual tests that use proper fonts instead of Courier.
 /// Uses Helvetica Neue for UI (sans-serif) and Menlo for code (monospace),
@@ -176,7 +238,7 @@ pub fn watch_config_file(
     let (tx, rx) = mpsc::unbounded();
     let task = executor.spawn(async move {
         let path = fs.canonicalize(&path).await.unwrap_or_else(|_| path);
-        let (events, _) = fs.watch(&path, Duration::from_millis(100)).await;
+        let (events, watcher) = fs.watch(&path, Duration::from_millis(100)).await;
         futures::pin_mut!(events);
 
         let contents = fs.load(&path).await.unwrap_or_default();
@@ -188,6 +250,13 @@ pub fn watch_config_file(
             if events.next().await.is_none() {
                 break;
             }
+            if !fs.path_exists(&path) {
+                watcher.remove(&path).log_err();
+            }
+            watcher
+                .add(&path)
+                .with_context(|| format!("watching {path:?}"))
+                .log_err();
 
             if let Ok(contents) = fs.load(&path).await
                 && tx.unbounded_send(contents).is_err()

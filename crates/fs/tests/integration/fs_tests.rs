@@ -511,96 +511,59 @@ async fn test_realfs_atomic_write_non_existing_file(executor: BackgroundExecutor
 }
 
 #[gpui::test]
-async fn test_realfs_atomic_write_if_unchanged_existing_file(executor: BackgroundExecutor) {
-    let fs = RealFs::new(None, executor);
-    let temp_dir = TempDir::new().unwrap();
-    let path = temp_dir.path().join("settings.json");
-    std::fs::write(&path, "old").unwrap();
-
-    let replaced = gpui::block_on(fs.atomic_write_if_unchanged(
-        path.clone(),
-        "old".to_owned(),
-        "new".to_owned(),
-    ))
-    .unwrap();
-    assert!(replaced);
-    assert_eq!(std::fs::read(&path).unwrap(), b"new");
-    assert_eq!(directory_entries(temp_dir.path()), vec![path.clone()]);
-
-    let foreign = b"{\"foreign\": true}\xff";
-    std::fs::write(&path, foreign).unwrap();
-    let replaced = gpui::block_on(fs.atomic_write_if_unchanged(
-        path.clone(),
-        "new".to_owned(),
-        "ours".to_owned(),
-    ))
-    .unwrap();
-    assert!(!replaced);
-    assert_eq!(std::fs::read(&path).unwrap(), foreign);
-    assert_eq!(directory_entries(temp_dir.path()), vec![path]);
-}
-
-#[gpui::test]
-async fn test_realfs_atomic_write_if_unchanged_missing_file(executor: BackgroundExecutor) {
-    let fs = RealFs::new(None, executor);
-    let temp_dir = TempDir::new().unwrap();
-    let path = temp_dir.path().join("settings.json");
-
-    let replaced = gpui::block_on(fs.atomic_write_if_unchanged(
-        path.clone(),
-        "expected".to_owned(),
-        "ours".to_owned(),
-    ))
-    .unwrap();
-    assert!(!replaced);
-    assert_eq!(directory_entries(temp_dir.path()), Vec::<PathBuf>::new());
-
-    let replaced = gpui::block_on(fs.atomic_write_if_unchanged(
-        path.clone(),
-        String::new(),
-        "ours".to_owned(),
-    ))
-    .unwrap();
-    assert!(replaced);
-    assert_eq!(std::fs::read(&path).unwrap(), b"ours");
-    assert_eq!(directory_entries(temp_dir.path()), vec![path]);
-}
-
-#[gpui::test]
-#[cfg(unix)]
-async fn test_realfs_atomic_write_if_unchanged_dangling_symlink(executor: BackgroundExecutor) {
-    let fs = RealFs::new(None, executor);
-    let temp_dir = TempDir::new().unwrap();
-    let path = temp_dir.path().join("settings.json");
-    std::os::unix::fs::symlink("missing.json", &path).unwrap();
-
-    let replaced = gpui::block_on(fs.atomic_write_if_unchanged(
-        path.clone(),
-        String::new(),
-        "ours".to_owned(),
-    ))
-    .unwrap();
-    assert!(replaced);
-    assert_eq!(std::fs::read(&path).unwrap(), b"ours");
-    assert_eq!(directory_entries(temp_dir.path()), vec![path]);
-}
-
-#[gpui::test]
 async fn test_fake_fs_atomic_write_if_unchanged_compares_bytes(executor: BackgroundExecutor) {
     let fs = FakeFs::new(executor);
     fs.insert_tree(path!("/root"), json!({})).await;
     let path = PathBuf::from(path!("/root/settings.json"));
-    fs.insert_file(&path, vec![0xff, 0xfe]).await;
+
+    assert_eq!(
+        fs.atomic_write_if_unchanged(&path, Some(b""), b"first")
+            .await
+            .unwrap(),
+        false
+    );
+    assert_eq!(
+        fs.atomic_write_if_unchanged(&path, None, &[0xff, 0xfe])
+            .await
+            .unwrap(),
+        true
+    );
+    assert_eq!(
+        fs.atomic_write_if_unchanged(&path, None, b"overwrite")
+            .await
+            .unwrap(),
+        false
+    );
 
     let replaced = fs
-        .atomic_write_if_unchanged(path.clone(), String::new(), "ours".to_owned())
+        .atomic_write_if_unchanged(&path, Some(b""), b"ours")
         .await
         .unwrap();
-
     assert_eq!(
         (replaced, fs.load_bytes(&path).await.unwrap()),
         (false, vec![0xff, 0xfe])
     );
+
+    let replaced_with_bytes = fs
+        .atomic_write_if_unchanged(&path, Some(&[0xff, 0xfe]), b"ours")
+        .await
+        .unwrap();
+    assert_eq!(
+        (replaced_with_bytes, fs.load_bytes(&path).await.unwrap()),
+        (true, b"ours".to_vec())
+    );
+
+    let link = PathBuf::from(path!("/root/link.json"));
+    let target = PathBuf::from(path!("/root/dots/settings.json"));
+    fs.insert_symlink(&link, target.clone()).await;
+    assert_eq!(
+        fs.atomic_write_if_unchanged(&link, None, b"stowed")
+            .await
+            .unwrap(),
+        true
+    );
+    assert_eq!(fs.is_symlink(&link).await.unwrap(), true);
+    assert_eq!(fs.load_bytes(&target).await.unwrap(), b"stowed".to_vec());
 }
 
 #[gpui::test]
@@ -1794,13 +1757,4 @@ async fn restore_can_be_retried_after_collision(cx: &mut TestAppContext) {
         fs.restore(trash_id).await.unwrap_err(),
         TrashRestoreError::AlreadyRestored
     ));
-}
-
-fn directory_entries(path: &Path) -> Vec<PathBuf> {
-    let mut entries = std::fs::read_dir(path)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect::<Vec<_>>();
-    entries.sort();
-    entries
 }

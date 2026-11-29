@@ -19,4 +19,8 @@ doctest = false
 const_format.workspace = true
 dirs.workspace = true
 ignore.workspace = true
+sha2.workspace = true
 util.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

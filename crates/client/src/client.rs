@@ -212,6 +212,7 @@ pub struct Client {
     telemetry: Arc<Telemetry>,
     credentials_provider: ClientCredentialsProvider,
     state: RwLock<ClientState>,
+    cloud_websocket_connected: (Mutex<watch::Sender<bool>>, watch::Receiver<bool>),
     handler_set: Mutex<ProtoMessageHandlerSet>,
     message_to_client_handlers: Mutex<Vec<MessageToClientHandler>>,
     sign_out_tx: Mutex<Option<mpsc::UnboundedSender<()>>>,
@@ -558,6 +559,8 @@ impl Client {
         http: Arc<HttpClientWithUrl>,
         cx: &mut App,
     ) -> Arc<Self> {
+        let (cloud_websocket_connected_tx, cloud_websocket_connected_rx) =
+            watch::channel_with(false);
         Arc::new(Self {
             id: AtomicU64::new(0),
             peer: Peer::new(0),
@@ -566,6 +569,10 @@ impl Client {
             http,
             credentials_provider: ClientCredentialsProvider::new(cx),
             state: Default::default(),
+            cloud_websocket_connected: (
+                Mutex::new(cloud_websocket_connected_tx),
+                cloud_websocket_connected_rx,
+            ),
             handler_set: Default::default(),
             message_to_client_handlers: Mutex::new(Vec::new()),
             sign_out_tx: Mutex::new(None),
@@ -612,9 +619,15 @@ impl Client {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn teardown(&self) {
-        let mut state = self.state.write();
-        state._reconnect_task.take();
-        state._cloud_connection_task.take();
+        let tasks = {
+            let mut state = self.state.write();
+            (
+                state._reconnect_task.take(),
+                state._cloud_connection_task.take(),
+            )
+        };
+        drop(tasks);
+        self.set_cloud_websocket_connected(false);
         self.handler_set.lock().clear();
         self.peer.teardown();
     }
@@ -675,68 +688,96 @@ impl Client {
         self.state.read().cloud_connection_id.1.clone()
     }
 
+    pub fn is_cloud_websocket_connected(&self) -> bool {
+        *self.cloud_websocket_connected.1.borrow()
+    }
+
+    pub fn cloud_websocket_connected(&self) -> watch::Receiver<bool> {
+        self.cloud_websocket_connected.1.clone()
+    }
+
+    fn set_cloud_websocket_connected(&self, connected: bool) {
+        let mut sender = self.cloud_websocket_connected.0.lock();
+        let current = *self.cloud_websocket_connected.1.borrow();
+        if current != connected {
+            *sender.borrow_mut() = connected;
+        }
+    }
+
     fn set_status(self: &Arc<Self>, status: Status, cx: &AsyncApp) {
         log::info!("set status on client {}: {:?}", self.id(), status);
-        let mut state = self.state.write();
-        *state.status.0.borrow_mut() = status;
+        let mut dropped_tasks = None;
+        let mut disconnect_cloud_websocket = false;
+        {
+            let mut state = self.state.write();
+            *state.status.0.borrow_mut() = status;
 
-        match status {
-            Status::Connected { .. } => {
-                state._reconnect_task = None;
-            }
-            Status::ConnectionLost => {
-                let client = self.clone();
-                state._reconnect_task = Some(cx.spawn(async move |cx| {
-                    #[cfg(any(test, feature = "test-support"))]
-                    let mut rng = StdRng::seed_from_u64(0);
-                    #[cfg(not(any(test, feature = "test-support")))]
-                    let mut rng = StdRng::from_os_rng();
+            match status {
+                Status::Connected { .. } => {
+                    dropped_tasks = Some((state._reconnect_task.take(), None));
+                }
+                Status::ConnectionLost => {
+                    let client = self.clone();
+                    let task = cx.spawn(async move |cx| {
+                        #[cfg(any(test, feature = "test-support"))]
+                        let mut rng = StdRng::seed_from_u64(0);
+                        #[cfg(not(any(test, feature = "test-support")))]
+                        let mut rng = StdRng::from_os_rng();
 
-                    let mut delay = INITIAL_RECONNECTION_DELAY;
-                    loop {
-                        match client.connect(true, cx).await {
-                            ConnectionResult::Timeout => {
-                                log::error!("client connect attempt timed out")
-                            }
-                            ConnectionResult::ConnectionReset => {
-                                log::error!("client connect attempt reset")
-                            }
-                            ConnectionResult::Result(r) => {
-                                if let Err(error) = r {
-                                    log::error!("failed to connect: {error}");
-                                } else {
-                                    break;
+                        let mut delay = INITIAL_RECONNECTION_DELAY;
+                        loop {
+                            match client.connect(true, cx).await {
+                                ConnectionResult::Timeout => {
+                                    log::error!("client connect attempt timed out")
+                                }
+                                ConnectionResult::ConnectionReset => {
+                                    log::error!("client connect attempt reset")
+                                }
+                                ConnectionResult::Result(r) => {
+                                    if let Err(error) = r {
+                                        log::error!("failed to connect: {error}");
+                                    } else {
+                                        break;
+                                    }
                                 }
                             }
-                        }
 
-                        if matches!(
-                            *client.status().borrow(),
-                            Status::AuthenticationError | Status::ConnectionError
-                        ) {
-                            client.set_status(
-                                Status::ReconnectionError {
-                                    next_reconnection: Instant::now() + delay,
-                                },
-                                cx,
-                            );
-                            let jitter = Duration::from_millis(
-                                rng.random_range(0..delay.as_millis() as u64),
-                            );
-                            cx.background_executor().timer(delay + jitter).await;
-                            delay = cmp::min(delay * 2, MAX_RECONNECTION_DELAY);
-                        } else {
-                            break;
+                            if matches!(
+                                *client.status().borrow(),
+                                Status::AuthenticationError | Status::ConnectionError
+                            ) {
+                                client.set_status(
+                                    Status::ReconnectionError {
+                                        next_reconnection: Instant::now() + delay,
+                                    },
+                                    cx,
+                                );
+                                let jitter = Duration::from_millis(
+                                    rng.random_range(0..delay.as_millis() as u64),
+                                );
+                                cx.background_executor().timer(delay + jitter).await;
+                                delay = cmp::min(delay * 2, MAX_RECONNECTION_DELAY);
+                            } else {
+                                break;
+                            }
                         }
-                    }
-                }));
+                    });
+                    dropped_tasks = Some((state._reconnect_task.replace(task), None));
+                }
+                Status::SignedOut | Status::UpgradeRequired => {
+                    self.telemetry.set_authenticated_user_info(None, false);
+                    dropped_tasks = Some((
+                        state._reconnect_task.take(),
+                        state._cloud_connection_task.take(),
+                    ));
+                    disconnect_cloud_websocket = true;
+                }
+                _ => {}
             }
-            Status::SignedOut | Status::UpgradeRequired => {
-                self.telemetry.set_authenticated_user_info(None, false);
-                state._reconnect_task.take();
-                state._cloud_connection_task.take();
-            }
-            _ => {}
+        }
+        drop(dropped_tasks);
+        if disconnect_cloud_websocket {
+            self.set_cloud_websocket_connected(false);
         }
     }
 
@@ -999,7 +1040,8 @@ impl Client {
                 delay = cmp::min(delay * 2, MAX_RECONNECTION_DELAY);
             }
         });
-        self.state.write()._cloud_connection_task = Some(task);
+        let previous_task = self.state.write()._cloud_connection_task.replace(task);
+        drop(previous_task);
     }
 
     /// Runs a single attempt of the cloud websocket connection, returning once the connection
@@ -1013,6 +1055,13 @@ impl Client {
 
         let (mut messages, _cloud_io_task) = cx.update(|cx| connection.spawn(cx));
 
+        self.set_cloud_websocket_connected(true);
+        let _disconnect_guard = util::defer({
+            let client = self.clone();
+            move || {
+                client.set_cloud_websocket_connected(false);
+            }
+        });
         {
             let mut state = self.state.write();
             let mut cloud_connection_id = state.cloud_connection_id.0.borrow_mut();

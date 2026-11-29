@@ -30,20 +30,6 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
 use std::mem::MaybeUninit;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use rustix::{
-    fs::{CWD, RenameFlags, renameat_with},
-    io::Errno,
-};
-#[cfg(target_os = "windows")]
-use windows::{
-    Win32::{
-        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2},
-        Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW},
-    },
-    core::{HRESULT, HSTRING},
-};
-
 use async_tar::Archive;
 use futures::{AsyncRead, FutureExt as _, Stream, StreamExt, future::BoxFuture};
 use git::repository::{GitRepository, RealGitRepository, untrusted_git_command};
@@ -171,9 +157,9 @@ pub trait Fs: Send + Sync {
     async fn atomic_write(&self, path: PathBuf, text: String) -> Result<()>;
     async fn atomic_write_if_unchanged(
         &self,
-        path: PathBuf,
-        expected_text: String,
-        text: String,
+        path: &Path,
+        expected_contents: Option<&[u8]>,
+        new_contents: &[u8],
     ) -> Result<bool>;
     async fn save(&self, path: &Path, text: &Rope, line_ending: LineEnding) -> Result<()>;
     async fn write(&self, path: &Path, content: &[u8]) -> Result<()>;
@@ -697,6 +683,11 @@ impl RealFs {
         match result {
             Ok(()) => Ok(true),
             Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+            Err(std::fs::TryLockError::Error(error))
+                if error.kind() == io::ErrorKind::Interrupted =>
+            {
+                Ok(false)
+            }
             Err(std::fs::TryLockError::Error(error)) => {
                 Err(error).with_context(|| format!("locking {path:?}"))
             }
@@ -1135,18 +1126,6 @@ impl Fs for RealFs {
         Ok(())
     }
 
-    async fn atomic_write_if_unchanged(
-        &self,
-        path: PathBuf,
-        expected_text: String,
-        data: String,
-    ) -> Result<bool> {
-        smol::unblock(move || {
-            compare_and_swap_file(&path, expected_text.as_bytes(), data.as_bytes())
-        })
-        .await
-    }
-
     #[cfg(target_os = "windows")]
     async fn atomic_write(&self, path: PathBuf, data: String) -> Result<()> {
         smol::unblock(move || {
@@ -1174,6 +1153,21 @@ impl Fs for RealFs {
         })
         .await?;
         Ok(())
+    }
+
+    async fn atomic_write_if_unchanged(
+        &self,
+        path: &Path,
+        expected_contents: Option<&[u8]>,
+        new_contents: &[u8],
+    ) -> Result<bool> {
+        let path = path.to_path_buf();
+        let expected_contents = expected_contents.map(<[u8]>::to_vec);
+        let new_contents = new_contents.to_vec();
+        smol::unblock(move || {
+            write_atomically_if_unchanged(&path, expected_contents.as_deref(), &new_contents)
+        })
+        .await
     }
 
     async fn save(&self, path: &Path, text: &Rope, line_ending: LineEnding) -> Result<()> {
@@ -1660,6 +1654,7 @@ struct FakeFsState {
     job_event_subscribers: Arc<Mutex<Vec<JobEventSender>>>,
     trash: Mutex<SlotMap<TrashId, (TrashedEntry, FakeFsEntry)>>,
     remove_dir_errors: std::collections::HashMap<PathBuf, String>,
+    write_errors: std::collections::HashMap<PathBuf, String>,
     case_sensitive: bool,
     // Keyed by inode because, as on a real file system, a lock belongs to the file
     // rather than its path: a file created in place of a removed one is unlocked.
@@ -1936,6 +1931,109 @@ impl FakeFsState {
         callback(new_entry)
     }
 
+    fn resolve_atomic_write_target(&mut self, path: &Path) -> Result<PathBuf> {
+        let mut current = normalize_path(path);
+        for _ in 0..MAX_SYMLINK_DEPTH {
+            match self.try_entry(&current, false) {
+                Some((FakeFsEntry::Symlink { target }, symlink_path)) => {
+                    let target = target.clone();
+                    current = normalize_path(&match symlink_path.parent() {
+                        Some(parent) => parent.join(target),
+                        None => target,
+                    });
+                }
+                Some((FakeFsEntry::File { .. }, resolved_path)) => return Ok(resolved_path),
+                Some((_, resolved_path)) => anyhow::bail!("not a regular file: {resolved_path:?}"),
+                None => return Ok(current),
+            }
+        }
+        anyhow::bail!("too many levels of symbolic links while resolving {path:?}")
+    }
+
+    fn create_dir_all_locked(&mut self, path: &Path) -> Result<()> {
+        let mut created_dirs = Vec::new();
+        let mut current_path = PathBuf::new();
+        for component in path.components() {
+            let should_skip = matches!(component, Component::Prefix(..) | Component::RootDir);
+            current_path.push(component);
+            if should_skip {
+                continue;
+            }
+            let inode = self.get_and_increment_inode();
+            let mtime = self.get_and_increment_mtime();
+            self.write_path(&current_path, |entry| {
+                entry.or_insert_with(|| {
+                    created_dirs.push((current_path.clone(), Some(PathEventKind::Created)));
+                    FakeFsEntry::Dir {
+                        inode,
+                        mtime,
+                        len: 0,
+                        entries: BTreeMap::new(),
+                        git_repo_state: None,
+                    }
+                });
+                Ok(())
+            })?;
+        }
+        self.emit_event(created_dirs);
+        Ok(())
+    }
+
+    fn write_file_locked(
+        &mut self,
+        path: &Path,
+        new_content: Vec<u8>,
+        recreate_inode: bool,
+    ) -> Result<()> {
+        let error_key = FakeFs::error_injection_key(path);
+        if let Some(message) = self.write_errors.get(&error_key) {
+            anyhow::bail!("{message}");
+        }
+        let path_buf = path.to_path_buf();
+        *self.path_write_counts.entry(path_buf).or_insert(0) += 1;
+        let new_inode = self.get_and_increment_inode();
+        let new_mtime = self.get_and_increment_mtime();
+        let new_len = new_content.len() as u64;
+        let mut kind = None;
+        self.write_path(path, |entry| {
+            match entry {
+                btree_map::Entry::Vacant(entry) => {
+                    kind = Some(PathEventKind::Created);
+                    entry.insert(FakeFsEntry::File {
+                        inode: new_inode,
+                        mtime: new_mtime,
+                        len: new_len,
+                        content: new_content,
+                        git_dir_path: None,
+                    });
+                }
+                btree_map::Entry::Occupied(mut entry) => {
+                    kind = Some(PathEventKind::Changed);
+                    if let FakeFsEntry::File {
+                        inode,
+                        mtime,
+                        len,
+                        content,
+                        ..
+                    } = entry.get_mut()
+                    {
+                        *mtime = new_mtime;
+                        *content = new_content;
+                        *len = new_len;
+                        if recreate_inode {
+                            *inode = new_inode;
+                        }
+                    } else {
+                        anyhow::bail!("not a file")
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        self.emit_event([(path, kind)]);
+        Ok(())
+    }
+
     /// Returns the inode of the file that locking `path` locks, creating it if needed.
     fn lock_file_inode(&mut self, path: &Path) -> Result<u64> {
         if let Some((entry, _)) = self.try_entry(path, true) {
@@ -2164,6 +2262,7 @@ impl FakeFs {
             job_event_subscribers: Arc::new(Mutex::new(Vec::new())),
             trash: Mutex::new(SlotMap::with_key()),
             remove_dir_errors: Default::default(),
+            write_errors: std::collections::HashMap::default(),
             case_sensitive: true,
             file_locks: Default::default(),
             file_lock_waiters: Vec::new(),
@@ -2261,58 +2360,9 @@ impl FakeFs {
         new_content: Vec<u8>,
         recreate_inode: bool,
     ) -> Result<()> {
-        fn inner(
-            this: &FakeFs,
-            path: &Path,
-            new_content: Vec<u8>,
-            recreate_inode: bool,
-        ) -> Result<()> {
-            let mut state = this.state.lock();
-            let path_buf = path.to_path_buf();
-            *state.path_write_counts.entry(path_buf).or_insert(0) += 1;
-            let new_inode = state.get_and_increment_inode();
-            let new_mtime = state.get_and_increment_mtime();
-            let new_len = new_content.len() as u64;
-            let mut kind = None;
-            state.write_path(path, |entry| {
-                match entry {
-                    btree_map::Entry::Vacant(e) => {
-                        kind = Some(PathEventKind::Created);
-                        e.insert(FakeFsEntry::File {
-                            inode: new_inode,
-                            mtime: new_mtime,
-                            len: new_len,
-                            content: new_content,
-                            git_dir_path: None,
-                        });
-                    }
-                    btree_map::Entry::Occupied(mut e) => {
-                        kind = Some(PathEventKind::Changed);
-                        if let FakeFsEntry::File {
-                            inode,
-                            mtime,
-                            len,
-                            content,
-                            ..
-                        } = e.get_mut()
-                        {
-                            *mtime = new_mtime;
-                            *content = new_content;
-                            *len = new_len;
-                            if recreate_inode {
-                                *inode = new_inode;
-                            }
-                        } else {
-                            anyhow::bail!("not a file")
-                        }
-                    }
-                }
-                Ok(())
-            })?;
-            state.emit_event([(path, kind)]);
-            Ok(())
-        }
-        inner(self, path.as_ref(), new_content, recreate_inode)
+        self.state
+            .lock()
+            .write_file_locked(path.as_ref(), new_content, recreate_inode)
     }
 
     pub fn read_file_sync(&self, path: impl AsRef<Path>) -> Result<Vec<u8>> {
@@ -2961,21 +3011,30 @@ impl FakeFs {
         self.state
             .lock()
             .remove_dir_errors
-            .insert(Self::remove_dir_error_key(path.as_ref()), message);
+            .insert(Self::error_injection_key(path.as_ref()), message);
     }
 
     pub fn clear_remove_dir_error(&self, path: impl AsRef<Path>) {
         self.state
             .lock()
             .remove_dir_errors
-            .remove(&Self::remove_dir_error_key(path.as_ref()));
+            .remove(&Self::error_injection_key(path.as_ref()));
+    }
+
+    pub fn set_write_error(&self, path: impl AsRef<Path>, message: Option<&str>) {
+        let key = Self::error_injection_key(path.as_ref());
+        let mut state = self.state.lock();
+        match message {
+            Some(message) => state.write_errors.insert(key, String::from(message)),
+            None => state.write_errors.remove(&key),
+        };
     }
 
     /// Entry resolution in `try_entry` ignores drive prefixes, so the error
     /// injection map must too.
     /// Otherwise, on Windows, a key like `C:\workspace\dir` would never match a
     /// lookup for `\workspace\dir`.
-    fn remove_dir_error_key(path: &Path) -> PathBuf {
+    fn error_injection_key(path: &Path) -> PathBuf {
         normalize_path(path)
             .components()
             .skip_while(|component| matches!(component, Component::Prefix(_)))
@@ -3127,7 +3186,7 @@ impl FakeFs {
             .state
             .lock()
             .remove_dir_errors
-            .get(&Self::remove_dir_error_key(&path))
+            .get(&Self::error_injection_key(&path))
         {
             anyhow::bail!("{message}");
         }
@@ -3633,20 +3692,27 @@ impl Fs for FakeFs {
 
     async fn atomic_write_if_unchanged(
         &self,
-        path: PathBuf,
-        expected_text: String,
-        data: String,
+        path: &Path,
+        expected_contents: Option<&[u8]>,
+        new_contents: &[u8],
     ) -> Result<bool> {
         self.simulate_random_delay().await;
-        let path = normalize_path(path.as_path());
-        if let Some(path) = path.parent() {
-            self.create_dir(path).await?;
-        }
-        let current_bytes = self.read_file_sync(&path).unwrap_or_default();
-        if current_bytes != expected_text.as_bytes() {
+        let mut state = self.state.lock();
+        let target = state.resolve_atomic_write_target(path)?;
+        let matches = match state.try_entry(&target, true) {
+            Some((entry, _)) => {
+                let current = entry.file_content(&target)?;
+                expected_contents.is_some_and(|expected| current.as_slice() == expected)
+            }
+            None => expected_contents.is_none(),
+        };
+        if !matches {
             return Ok(false);
         }
-        self.write_file_internal(path, data.into_bytes(), true)?;
+        if let Some(parent) = target.parent() {
+            state.create_dir_all_locked(parent)?;
+        }
+        state.write_file_locked(&target, new_contents.to_vec(), true)?;
         Ok(true)
     }
 
@@ -4061,244 +4127,111 @@ async fn file_id(path: impl AsRef<Path>) -> Result<u64> {
     .await
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-const MAX_CONTENT_SWAPS: usize = 4;
+const MAX_SYMLINK_DEPTH: usize = 40;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn compare_and_swap_file(path: &Path, expected: &[u8], data: &[u8]) -> Result<bool> {
-    if read_bytes_or_empty(path)? != expected {
-        return Ok(false);
-    }
-    let mut temp_file =
-        tempfile::NamedTempFile::new_in(path.parent().unwrap_or(paths::temp_dir()))?;
-    temp_file.write_all(data)?;
-    temp_file.as_file().sync_all()?;
-    let mut temp_path = temp_file.into_temp_path();
-    for _ in 0..MAX_CONTENT_SWAPS {
-        if expected.is_empty() {
-            match renameat_with(CWD, &*temp_path, CWD, path, RenameFlags::NOREPLACE) {
-                Ok(()) => {
-                    temp_path.disable_cleanup(true);
-                    return Ok(true);
-                }
-                Err(error) if error == Errno::EXIST => {}
-                Err(_) => return compare_and_persist(temp_path, path, expected),
-            }
-        }
-        match renameat_with(CWD, &*temp_path, CWD, path, RenameFlags::EXCHANGE) {
-            Ok(()) => {
-                temp_path.disable_cleanup(true);
-                let mut holder = temp_path.to_path_buf();
-                let result = resolve_displaced_content(
-                    path,
-                    &mut holder,
-                    expected,
-                    data,
-                    |target, holder| {
-                        renameat_with(CWD, holder.as_path(), CWD, target, RenameFlags::EXCHANGE)?;
-                        Ok(())
-                    },
-                );
-                return result.with_context(|| {
-                    format!("displaced content of {path:?} is kept at {holder:?}")
-                });
-            }
-            Err(error) if error == Errno::NOENT && expected.is_empty() => {}
-            Err(error) if error == Errno::NOENT => return Ok(false),
-            Err(_) => return compare_and_persist(temp_path, path, expected),
-        }
-    }
-    anyhow::bail!("{path:?} kept appearing and disappearing during a conditional write")
-}
-
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
-fn compare_and_swap_file(path: &Path, expected: &[u8], data: &[u8]) -> Result<bool> {
-    let mut temp_file =
-        tempfile::NamedTempFile::new_in(path.parent().unwrap_or(paths::temp_dir()))?;
-    temp_file.write_all(data)?;
-    compare_and_persist(temp_file.into_temp_path(), path, expected)
-}
-
-#[cfg(target_os = "windows")]
-fn compare_and_swap_file(path: &Path, expected: &[u8], data: &[u8]) -> Result<bool> {
-    if read_bytes_or_empty(path)? != expected {
-        return Ok(false);
-    }
-    let mut temp_dir = TempDir::new_in(path.parent().unwrap_or(paths::temp_dir()))?;
-    let replacement = temp_dir.path().join("temp_file");
-    let backup = temp_dir.path().join("backup");
-    std::fs::File::create_new(&replacement)?.write_all(data)?;
-    for _ in 0..MAX_CONTENT_SWAPS {
-        if expected.is_empty() {
-            match rename_without_replace(&replacement, path) {
-                Ok(()) => return Ok(true),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(anyhow::Error::from(error)),
-            }
-        }
-        match replace_file_with_backup(path, &replacement, &backup) {
-            Ok(()) => {
-                let temp_dir = temp_dir.keep();
-                let mut holder = backup.clone();
-                let result = resolve_displaced_content(
-                    path,
-                    &mut holder,
-                    expected,
-                    data,
-                    |target, holder| {
-                        let next = if *holder == replacement {
-                            &backup
-                        } else {
-                            &replacement
-                        };
-                        if let Err(error) = replace_file_with_backup(target, holder.as_path(), next)
-                        {
-                            if error.code()
-                                == HRESULT::from_win32(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2.0)
-                            {
-                                rename_without_replace(next, target).with_context(|| {
-                                    format!(
-                                        "{target:?} is missing, its content is kept at {next:?}"
-                                    )
-                                })?;
-                            }
-                            return Err(anyhow::Error::from(error));
-                        }
-                        *holder = next.clone();
-                        Ok(())
-                    },
-                );
-                if result.is_ok()
-                    && let Err(error) = std::fs::remove_dir(&temp_dir)
-                {
-                    log::error!("failed to remove {temp_dir:?}: {error}");
-                }
-                return result.with_context(|| {
-                    format!("displaced content of {path:?} is kept at {holder:?}")
-                });
-            }
-            Err(error) if error.code() == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0) => {
-                if !expected.is_empty() {
-                    return Ok(false);
-                }
-            }
-            Err(error)
-                if error.code() == HRESULT::from_win32(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2.0) =>
-            {
-                return match rename_without_replace(&backup, path) {
-                    Ok(()) => {
-                        Err(anyhow::Error::from(error)
-                            .context(format!("failed to replace {path:?}")))
-                    }
-                    Err(restore_error) => {
-                        temp_dir.disable_cleanup(true);
-                        Err(anyhow::Error::from(error).context(format!(
-                            "failed to replace {path:?}, its original content is kept at {backup:?}: {restore_error}"
-                        )))
-                    }
+fn resolve_atomic_write_target(path: &Path) -> Result<PathBuf> {
+    let mut current = path.to_path_buf();
+    for _ in 0..MAX_SYMLINK_DEPTH {
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.is_symlink() => {
+                let link_target = std::fs::read_link(&current)
+                    .with_context(|| format!("reading symlink {current:?}"))?;
+                current = if link_target.is_absolute() {
+                    link_target
+                } else {
+                    current
+                        .parent()
+                        .filter(|parent| !parent.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(link_target)
                 };
             }
-            Err(error) => {
-                return Err(
-                    anyhow::Error::from(error).context(format!("failed to replace {path:?}"))
-                );
-            }
+            Ok(metadata) if metadata.is_file() => return Ok(current),
+            Ok(_) => anyhow::bail!("not a regular file: {current:?}"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(current),
+            Err(error) => return Err(error).with_context(|| format!("resolving {current:?}")),
         }
     }
-    anyhow::bail!("{path:?} kept appearing and disappearing during a conditional write")
+    anyhow::bail!("too many levels of symbolic links while resolving {path:?}")
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn resolve_displaced_content(
-    target: &Path,
-    holder: &mut PathBuf,
-    expected: &[u8],
-    data: &[u8],
-    mut swap: impl FnMut(&Path, &mut PathBuf) -> Result<()>,
-) -> Result<bool> {
-    let displaced = read_displaced_content(holder)?;
-    if displaced == expected {
-        remove_displaced_file(holder);
-        return Ok(true);
-    }
-    let mut visible = data.to_vec();
-    let mut restoring = displaced;
-    for _ in 0..MAX_CONTENT_SWAPS {
-        swap(target, holder)?;
-        let displaced = read_displaced_content(holder)?;
-        if displaced == visible {
-            anyhow::ensure!(
-                displaced == data || displaced == expected,
-                "{target:?} was modified concurrently"
-            );
-            remove_displaced_file(holder);
-            return Ok(false);
-        }
-        visible = restoring;
-        restoring = displaced;
-    }
-    anyhow::bail!("{target:?} kept changing while restoring its content")
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn read_displaced_content(path: &Path) -> io::Result<Vec<u8>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(bytes),
-        Err(error)
-            if error.kind() == io::ErrorKind::NotFound
-                && std::fs::symlink_metadata(path)
-                    .is_ok_and(|metadata| metadata.file_type().is_symlink()) =>
-        {
-            Ok(Vec::new())
-        }
-        Err(error) => Err(error),
+fn target_matches_expected(target: &Path, expected_contents: Option<&[u8]>) -> Result<bool> {
+    match std::fs::read(target) {
+        Ok(current) => Ok(expected_contents.is_some_and(|expected| current.as_slice() == expected)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(expected_contents.is_none()),
+        Err(error) => Err(error).with_context(|| format!("reading {target:?}")),
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn remove_displaced_file(path: &Path) {
-    if let Err(error) = std::fs::remove_file(path) {
-        log::error!("failed to remove {path:?}: {error}");
-    }
-}
-
-#[cfg(unix)]
-fn compare_and_persist(
-    temp_path: tempfile::TempPath,
+#[cfg(not(target_os = "windows"))]
+fn write_atomically_if_unchanged(
     path: &Path,
-    expected: &[u8],
+    expected_contents: Option<&[u8]>,
+    new_contents: &[u8],
 ) -> Result<bool> {
-    if read_bytes_or_empty(path)? != expected {
+    let target = resolve_atomic_write_target(path)?;
+    if !target_matches_expected(&target, expected_contents)? {
         return Ok(false);
     }
-    temp_path.persist(path)?;
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {parent:?}"))?;
+    let existing_permissions = std::fs::metadata(&target)
+        .ok()
+        .filter(|metadata| metadata.is_file())
+        .map(|metadata| metadata.permissions());
+    let mut temp_file = tempfile::NamedTempFile::new_in(parent)?;
+    temp_file.write_all(new_contents)?;
+    temp_file.flush()?;
+    temp_file.as_file().sync_all()?;
+    if let Some(permissions) = existing_permissions {
+        temp_file.as_file().set_permissions(permissions)?;
+    }
+    if !target_matches_expected(&target, expected_contents)? {
+        return Ok(false);
+    }
+    if expected_contents.is_none() {
+        match temp_file.persist_noclobber(&target) {
+            Ok(_) => {}
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(error) => return Err(anyhow::Error::from(error)),
+        }
+    } else {
+        temp_file.persist(&target)?;
+    }
     Ok(true)
 }
 
-fn read_bytes_or_empty(path: &Path) -> io::Result<Vec<u8>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(bytes),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(error),
-    }
-}
-
 #[cfg(target_os = "windows")]
-fn replace_file_with_backup(
-    replaced_file: &Path,
-    replacement_file: &Path,
-    backup_file: &Path,
-) -> windows::core::Result<()> {
-    unsafe {
-        ReplaceFileW(
-            &HSTRING::from(replaced_file.as_os_str()),
-            &HSTRING::from(replacement_file.as_os_str()),
-            &HSTRING::from(backup_file.as_os_str()),
-            REPLACE_FILE_FLAGS::default(),
-            None,
-            None,
-        )
+fn write_atomically_if_unchanged(
+    path: &Path,
+    expected_contents: Option<&[u8]>,
+    new_contents: &[u8],
+) -> Result<bool> {
+    let target = resolve_atomic_write_target(path)?;
+    if !target_matches_expected(&target, expected_contents)? {
+        return Ok(false);
     }
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {parent:?}"))?;
+    let temp_dir = TempDir::new_in(parent)?;
+    let temp_file_path = temp_dir.path().join("temp_file");
+    {
+        let mut file = std::fs::File::create_new(&temp_file_path)?;
+        file.write_all(new_contents)?;
+        file.flush()?;
+        file.sync_all()?;
+    }
+    if !target_matches_expected(&target, expected_contents)? {
+        return Ok(false);
+    }
+    atomic_replace(target.as_path(), temp_file_path.as_path())?;
+    Ok(true)
 }
 
 #[cfg(target_os = "windows")]
@@ -4413,31 +4346,93 @@ mod tests {
         assert!(!has_reader, "the timed out git process is still running");
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[test]
-    fn test_displaced_content_of_another_writer_is_restored() {
+    #[gpui::test]
+    async fn test_atomic_write_if_unchanged_symlinks_and_guards(executor: BackgroundExecutor) {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        executor.allow_parking();
+        let fs = RealFs::new(None, executor);
         let temp_dir = tempfile::TempDir::new().unwrap();
-        let target = temp_dir.path().join("settings.json");
-        let mut holder = temp_dir.path().join("displaced");
-        std::fs::write(&target, "ours").unwrap();
-        std::fs::write(&holder, "theirs").unwrap();
 
-        let written =
-            resolve_displaced_content(&target, &mut holder, b"base", b"ours", |target, holder| {
-                let target_content = std::fs::read(target)?;
-                std::fs::write(target, std::fs::read(&*holder)?)?;
-                std::fs::write(&*holder, target_content)?;
-                Ok(())
-            })
-            .unwrap();
+        let missing = temp_dir.path().join("nested/settings.json");
+        assert!(
+            !fs.atomic_write_if_unchanged(&missing, Some(b""), b"a")
+                .await
+                .unwrap()
+        );
+        assert!(!missing.parent().unwrap().exists());
+        assert!(
+            fs.atomic_write_if_unchanged(&missing, None, b"first")
+                .await
+                .unwrap()
+        );
+        assert_eq!(std::fs::read(&missing).unwrap(), b"first");
+        assert!(
+            !fs.atomic_write_if_unchanged(&missing, None, b"second")
+                .await
+                .unwrap()
+        );
 
+        std::fs::set_permissions(&missing, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            !fs.atomic_write_if_unchanged(&missing, Some(b"stale"), b"second")
+                .await
+                .unwrap()
+        );
+        assert!(
+            fs.atomic_write_if_unchanged(&missing, Some(b"first"), b"second")
+                .await
+                .unwrap()
+        );
+        assert_eq!(std::fs::read(&missing).unwrap(), b"second");
         assert_eq!(
-            (
-                written,
-                std::fs::read_to_string(&target).unwrap(),
-                holder.exists()
-            ),
-            (false, String::from("theirs"), false)
+            std::fs::metadata(&missing).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let dotfiles_target = temp_dir.path().join("dotfiles/sub/settings.json");
+        let link = temp_dir.path().join("config/settings.json");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(&dotfiles_target, &link).unwrap();
+        assert!(
+            !fs.atomic_write_if_unchanged(&link, Some(b""), b"x")
+                .await
+                .unwrap()
+        );
+        assert!(!dotfiles_target.parent().unwrap().exists());
+        assert!(
+            fs.atomic_write_if_unchanged(&link, None, b"stowed")
+                .await
+                .unwrap()
+        );
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read(&dotfiles_target).unwrap(), b"stowed");
+        assert!(
+            fs.atomic_write_if_unchanged(&link, Some(b"stowed"), b"updated")
+                .await
+                .unwrap()
+        );
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read(&dotfiles_target).unwrap(), b"updated");
+
+        let loop_a = temp_dir.path().join("loop_a");
+        let loop_b = temp_dir.path().join("loop_b");
+        symlink(&loop_b, &loop_a).unwrap();
+        symlink(&loop_a, &loop_b).unwrap();
+        assert!(
+            fs.atomic_write_if_unchanged(&loop_a, None, b"x")
+                .await
+                .is_err()
+        );
+
+        let dir_target = temp_dir.path().join("a_dir");
+        std::fs::create_dir(&dir_target).unwrap();
+        let dir_link = temp_dir.path().join("dir_link");
+        symlink(&dir_target, &dir_link).unwrap();
+        assert!(
+            fs.atomic_write_if_unchanged(&dir_link, None, b"x")
+                .await
+                .is_err()
         );
     }
 }

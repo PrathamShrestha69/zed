@@ -1,6 +1,6 @@
 use std::fmt;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SyncPath(Vec<String>);
 
 impl SyncPath {
@@ -35,20 +35,12 @@ impl SyncPath {
         Self(segments)
     }
 
-    pub fn is_root(&self) -> bool {
-        self.0.is_empty()
-    }
-
     pub fn segments(&self) -> &[String] {
         &self.0
     }
 
-    pub fn first(&self) -> Option<&str> {
-        self.0.first().map(String::as_str)
-    }
-
     pub fn starts_with(&self, prefix: &Self) -> bool {
-        self.0.len() >= prefix.0.len() && self.0[..prefix.0.len()] == prefix.0[..]
+        self.0.starts_with(&prefix.0)
     }
 }
 
@@ -112,10 +104,15 @@ mod tests {
     fn test_starts_with() {
         let prefix = SyncPath::from_segments(["macos"]);
         let path = SyncPath::from_segments(["macos", "buffer_font_size"]);
-        assert_eq!(path.starts_with(&prefix), true);
-        assert_eq!(prefix.starts_with(&path), false);
-        assert_eq!(path.starts_with(&path), true);
         let other = SyncPath::from_segments(["macos_other"]);
-        assert_eq!(other.starts_with(&prefix), false);
+        assert_eq!(
+            [
+                path.starts_with(&prefix),
+                prefix.starts_with(&path),
+                path.starts_with(&path),
+                other.starts_with(&prefix),
+            ],
+            [true, false, true, false]
+        );
     }
 }

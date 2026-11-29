@@ -1,9 +1,11 @@
 //! Paths to locations used by Zed.
 
 use std::env;
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{LazyLock, OnceLock};
 
+use sha2::{Digest as _, Sha256};
 use util::paths::SanitizedPath;
 pub use util::paths::home_dir;
 use util::rel_path::RelPath;
@@ -275,6 +277,100 @@ pub fn global_settings_file() -> &'static PathBuf {
 pub fn settings_sync_dir() -> &'static PathBuf {
     static SETTINGS_SYNC_DIR: OnceLock<PathBuf> = OnceLock::new();
     SETTINGS_SYNC_DIR.get_or_init(|| data_dir().join("settings_sync"))
+}
+
+pub fn settings_sync_state_dir() -> &'static PathBuf {
+    static SETTINGS_SYNC_STATE_DIR: OnceLock<PathBuf> = OnceLock::new();
+    SETTINGS_SYNC_STATE_DIR
+        .get_or_init(|| settings_sync_state_dir_for(settings_sync_dir(), settings_file()))
+}
+
+pub fn settings_sync_state_dir_for(base_dir: &Path, settings_file: &Path) -> PathBuf {
+    let canonical = canonicalize_settings_path(settings_file);
+    let digest = Sha256::digest(canonical.as_os_str().as_encoded_bytes());
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut key = String::with_capacity(32);
+    for byte in &digest[..16] {
+        key.push(HEX_DIGITS[(byte >> 4) as usize] as char);
+        key.push(HEX_DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    base_dir.join(key)
+}
+
+const MAX_SYMLINK_DEPTH: usize = 40;
+
+enum PathStep {
+    Prefix(OsString),
+    RootDir,
+    CurDir,
+    ParentDir,
+    Normal(OsString),
+}
+
+fn push_path_steps(remaining: &mut Vec<PathStep>, path: &Path) {
+    remaining.extend(path.components().rev().map(|component| match component {
+        Component::Prefix(prefix) => PathStep::Prefix(prefix.as_os_str().to_os_string()),
+        Component::RootDir => PathStep::RootDir,
+        Component::CurDir => PathStep::CurDir,
+        Component::ParentDir => PathStep::ParentDir,
+        Component::Normal(segment) => PathStep::Normal(segment.to_os_string()),
+    }));
+}
+
+fn canonicalize_settings_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return SanitizedPath::new(&canonical).as_path().to_path_buf();
+    }
+
+    let absolute = if path.is_relative() {
+        match env::current_dir() {
+            Ok(current_dir) => current_dir.join(path),
+            Err(_) => path.to_path_buf(),
+        }
+    } else {
+        path.to_path_buf()
+    };
+
+    let mut resolved = PathBuf::new();
+    let mut remaining = Vec::new();
+    push_path_steps(&mut remaining, &absolute);
+    let mut symlink_depth = 0;
+
+    while let Some(step) = remaining.pop() {
+        match step {
+            PathStep::Prefix(prefix) => {
+                resolved = PathBuf::from(prefix);
+            }
+            PathStep::RootDir => {
+                resolved.push(Component::RootDir.as_os_str());
+            }
+            PathStep::CurDir => {}
+            PathStep::ParentDir => {
+                resolved.pop();
+            }
+            PathStep::Normal(segment) => {
+                resolved.push(segment);
+                if let Ok(metadata) = std::fs::symlink_metadata(&resolved) {
+                    if metadata.is_symlink() {
+                        if symlink_depth < MAX_SYMLINK_DEPTH
+                            && let Ok(target) = std::fs::read_link(&resolved)
+                        {
+                            symlink_depth += 1;
+                            resolved.pop();
+                            if target.is_absolute() {
+                                resolved.clear();
+                            }
+                            push_path_steps(&mut remaining, &target);
+                        }
+                    } else if let Ok(canonical) = std::fs::canonicalize(&resolved) {
+                        resolved = SanitizedPath::new(&canonical).as_path().to_path_buf();
+                    }
+                }
+            }
+        }
+    }
+
+    SanitizedPath::new(&resolved).as_path().to_path_buf()
 }
 
 /// Returns the path to the `settings_backup.json` file.
@@ -605,4 +701,112 @@ pub fn global_gitignore_path() -> Option<PathBuf> {
     GLOBAL_GITIGNORE_PATH
         .get_or_init(::ignore::gitignore::gitconfig_excludes_path)
         .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_sync_state_dir_keys_by_canonical_settings_file() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let data_dir = temp_dir.path().join("data/settings_sync");
+        let config_a = temp_dir.path().join("config_a/zed/settings.json");
+        let config_b = temp_dir.path().join("config_b/zed/settings.json");
+        std::fs::create_dir_all(config_a.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(config_b.parent().unwrap()).unwrap();
+
+        let state_a_before_create = settings_sync_state_dir_for(&data_dir, &config_a);
+        let state_b = settings_sync_state_dir_for(&data_dir, &config_b);
+        assert_ne!(state_a_before_create, state_b);
+        assert_ne!(
+            state_a_before_create.join("write.lock"),
+            state_b.join("write.lock")
+        );
+        assert_eq!(state_a_before_create.parent(), Some(data_dir.as_path()));
+        assert_eq!(
+            state_a_before_create
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::len),
+            Some(32)
+        );
+
+        std::fs::write(&config_a, "{}").unwrap();
+        let state_a_after_create = settings_sync_state_dir_for(&data_dir, &config_a);
+        assert_eq!(state_a_before_create, state_a_after_create);
+
+        let via_dot_dot = config_a.parent().unwrap().join("../zed/./settings.json");
+        assert_eq!(
+            settings_sync_state_dir_for(&data_dir, &via_dot_dot),
+            state_a_after_create
+        );
+
+        #[cfg(unix)]
+        {
+            let link = temp_dir.path().join("symlink_settings.json");
+            std::os::unix::fs::symlink(&config_a, &link).unwrap();
+            assert_eq!(
+                settings_sync_state_dir_for(&data_dir, &link),
+                state_a_after_create
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_sync_state_dir_resolves_dangling_symlinks() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let data_dir = temp_dir.path().join("data/settings_sync");
+        let dotfiles_target = temp_dir.path().join("dotfiles/zed/settings.json");
+        let config_dir = temp_dir.path().join("config/zed");
+        std::fs::create_dir_all(&config_dir).unwrap();
+
+        let absolute_link = config_dir.join("settings.json");
+        std::os::unix::fs::symlink(&dotfiles_target, &absolute_link).unwrap();
+        let state_before_create = settings_sync_state_dir_for(&data_dir, &absolute_link);
+        assert_eq!(
+            state_before_create,
+            settings_sync_state_dir_for(&data_dir, &dotfiles_target)
+        );
+
+        let relative_dir = temp_dir.path().join("real_parent/nested");
+        std::fs::create_dir_all(&relative_dir).unwrap();
+        let symlinked_parent = temp_dir.path().join("linked_parent");
+        std::os::unix::fs::symlink(&relative_dir, &symlinked_parent).unwrap();
+        let relative_link = relative_dir.join("settings.json");
+        std::os::unix::fs::symlink("../../dotfiles/zed/settings.json", &relative_link).unwrap();
+        let via_linked_parent = symlinked_parent.join("settings.json");
+        assert_eq!(
+            settings_sync_state_dir_for(&data_dir, &via_linked_parent),
+            state_before_create
+        );
+
+        let chained_link = temp_dir.path().join("chained_settings.json");
+        std::os::unix::fs::symlink(&absolute_link, &chained_link).unwrap();
+        assert_eq!(
+            settings_sync_state_dir_for(&data_dir, &chained_link),
+            state_before_create
+        );
+
+        std::fs::create_dir_all(dotfiles_target.parent().unwrap()).unwrap();
+        std::fs::write(&dotfiles_target, "{}").unwrap();
+        let state_after_create = settings_sync_state_dir_for(&data_dir, &absolute_link);
+        assert_eq!(state_before_create, state_after_create);
+        assert_eq!(
+            settings_sync_state_dir_for(&data_dir, &via_linked_parent),
+            state_after_create
+        );
+        assert_eq!(
+            settings_sync_state_dir_for(&data_dir, &chained_link),
+            state_after_create
+        );
+
+        let loop_a = temp_dir.path().join("loop_a");
+        let loop_b = temp_dir.path().join("loop_b");
+        std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+        std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+        let loop_state = settings_sync_state_dir_for(&data_dir, &loop_a);
+        assert_eq!(loop_state.parent(), Some(data_dir.as_path()));
+    }
 }

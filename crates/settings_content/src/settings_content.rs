@@ -38,6 +38,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings_macros::{MergeFrom, with_fallible_options};
 
+pub const SETTINGS_SYNC_EXCLUDE_POINTER_PATTERN: &str = "^/$|^((^|/)(([^/ \\t\\r\\n*~\\x00]|~[01])|([^/ \\t\\r\\n*~\\x00]|~[01])([^/ \\t\\r\\n~\\x00]|~[01])|\\*([^/ \\t\\r\\n*~\\x00]|~[01])|([^/ \\t\\r\\n~\\x00]|~[01])([^/~\\x00]|~[01])+([^/ \\t\\r\\n~\\x00]|~[01])))+$";
+
 /// A non-negative size in pixels.
 ///
 /// Valid range: 0.0 and up
@@ -348,12 +350,12 @@ pub struct SettingsSyncContent {
     /// enabling on one machine can never flip it on another — consent
     /// stays per-device by construction.
     pub enabled: Option<bool>,
-    /// JSON pointers of settings that each device keeps for itself and never uploads, for example "/buffer_font_size" or "/lsp/*/initialization_options".
-    /// `*` matches one key and `**` matches any number of keys.
+    /// JSON pointers of settings that each device keeps for itself and never uploads, for example "/buffer_font_size".
     /// Merged with the built-in exclusions for environment variables, headers, OAuth clients, API keys, proxies, server URLs, audio devices and remote connections.
     #[schemars(extend("items" = {
         "type": "string",
-        "pattern": "^/$|^/?[^/\\s]([^/]*[^/\\s])?(/[^/\\s]([^/]*[^/\\s])?)*$"
+        "pattern": SETTINGS_SYNC_EXCLUDE_POINTER_PATTERN,
+        "errorMessage": "Not a valid exclusion. Write a JSON pointer such as \"/lsp/gopls/settings\". A key cannot be empty, cannot be `*` or `**`, cannot hold a NUL character, and cannot start or end with a space, a tab or a line break."
     }))]
     pub exclude: Option<Vec<String>>,
 }

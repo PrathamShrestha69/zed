@@ -20,7 +20,6 @@ pub enum MessageToClient {
         group_id: String,
         kind: String,
         version: u64,
-        document_id: String,
     },
     SyncedSettingsInvalidated,
 }
@@ -79,12 +78,11 @@ mod tests {
             group_id: "g".to_string(),
             kind: "settings".to_string(),
             version: 1,
-            document_id: "d".to_string(),
         };
         let bytes = message.serialize()?;
         assert_eq!(
             bytes,
-            b"\xa1\x75SyncedSettingsChanged\xa4\x68group_id\x61g\x64kind\x68settings\x67version\x01\x6bdocument_id\x61d"
+            b"\xa1\x75SyncedSettingsChanged\xa3\x68group_id\x61g\x64kind\x68settings\x67version\x01"
         );
         assert_eq!(MessageToClient::deserialize(&bytes)?, message);
 

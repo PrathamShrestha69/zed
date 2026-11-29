@@ -991,3 +991,9 @@ pub mod git_panel {
         ]
     );
 }
+
+pub mod settings_sync {
+    use gpui::actions;
+
+    actions!(settings_sync, [OpenStatus]);
+}

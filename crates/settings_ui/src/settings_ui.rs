@@ -6,6 +6,7 @@ use agent_skills::SkillIndex;
 use anyhow::{Context as _, Result};
 use cloud_api_types::OrganizationConfiguration;
 use editor::{Editor, EditorEvent};
+use feature_flags::{FeatureFlagAppExt as _, FeatureFlagStore};
 use futures::{StreamExt, channel::mpsc};
 use fuzzy::StringMatchCandidate;
 use gpui::{
@@ -960,6 +961,7 @@ pub struct SettingsWindow {
     worktree_root_dirs: HashMap<WorktreeId, String>,
     current_file: SettingsUiFile,
     pages: Vec<SettingsPage>,
+    settings_sync_visible: bool,
     sub_page_stack: Vec<SubPage>,
     opening_link: bool,
     search_bar: Entity<Editor>,
@@ -1831,16 +1833,19 @@ impl SettingsWindow {
                 this.list_state.remeasure();
                 ui_font_size = new_ui_font_size;
             }
+            if page_data::show_settings_sync_section(cx) != this.settings_sync_visible {
+                this.rebuild_pages(window, cx);
+            }
 
             cx.notify();
         })
         .detach();
 
-        use feature_flags::FeatureFlagAppExt as _;
         let mut last_is_staff = cx.is_staff();
-        cx.observe_global_in::<feature_flags::FeatureFlagStore>(window, move |this, window, cx| {
+        cx.observe_global_in::<FeatureFlagStore>(window, move |this, window, cx| {
             let is_staff = cx.is_staff();
-            if is_staff != last_is_staff {
+            let settings_sync_visible = page_data::show_settings_sync_section(cx);
+            if is_staff != last_is_staff || settings_sync_visible != this.settings_sync_visible {
                 last_is_staff = is_staff;
                 this.rebuild_pages(window, cx);
             }
@@ -1999,6 +2004,7 @@ impl SettingsWindow {
             current_file: current_file,
             project_setting_file_buffers: HashMap::default(),
             pages: vec![],
+            settings_sync_visible: false,
             sub_page_stack: vec![],
             opening_link: false,
             navbar_entries: vec![],
@@ -2547,6 +2553,7 @@ impl SettingsWindow {
 
     fn build_ui(&mut self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
         if self.pages.is_empty() {
+            self.settings_sync_visible = page_data::show_settings_sync_section(cx);
             self.pages = page_data::settings_data(cx);
             self.build_navbar(cx);
             self.setup_navbar_focus_subscriptions(window, cx);
@@ -5474,6 +5481,7 @@ pub mod test {
                 current_file: SettingsUiFile::User,
                 project_setting_file_buffers: HashMap::default(),
                 pages: vec![dummy_page],
+                settings_sync_visible: false,
                 search_bar,
                 navbar_entry: 0,
                 navbar_entries: Vec::default(),
@@ -5614,6 +5622,7 @@ pub mod test {
             current_file: crate::SettingsUiFile::User,
             project_setting_file_buffers: HashMap::default(),
             pages,
+            settings_sync_visible: false,
             search_bar: cx.new(|cx| Editor::single_line(window, cx)),
             navbar_entry: selected_idx.expect("Must have a selected navbar entry"),
             navbar_entries: Vec::default(),
@@ -7735,6 +7744,146 @@ pub mod test {
         credentials.assert_reads(&[url; 2]);
     }
 
+    #[gpui::test]
+    fn test_settings_sync_section_visibility_and_live_flag_updates(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            register_settings(cx);
+            cx.update_global::<SettingsStore, _>(|store, _| {
+                store.register_setting::<feature_flags::FeatureFlagsSettings>();
+            });
+            FeatureFlagStore::init(cx);
+            let app_state = AppState::test(cx);
+            AppState::set_global(app_state, cx);
+            set_settings_sync_test_state(false, false, cx);
+        });
+
+        let (settings_window, cx) =
+            cx.add_window_view(|window, cx| SettingsWindow::new(None, window, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            (
+                cx.cx
+                    .read(|cx| cx.has_flag::<feature_flags::SettingsSyncFeatureFlag>()),
+                has_settings_sync_action_link(&settings_window, cx),
+            ),
+            (false, false)
+        );
+
+        cx.cx
+            .update(|cx| set_settings_sync_test_state(true, false, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            (
+                cx.cx
+                    .read(|cx| cx.has_flag::<feature_flags::SettingsSyncFeatureFlag>()),
+                has_settings_sync_action_link(&settings_window, cx),
+            ),
+            (true, true)
+        );
+
+        cx.cx
+            .update(|cx| set_settings_sync_test_state(false, true, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            (
+                cx.cx
+                    .read(|cx| cx.has_flag::<feature_flags::SettingsSyncFeatureFlag>()),
+                has_settings_sync_action_link(&settings_window, cx),
+            ),
+            (false, true)
+        );
+
+        cx.cx
+            .update(|cx| set_settings_sync_test_state(false, false, cx));
+        cx.run_until_parked();
+        assert!(!has_settings_sync_action_link(&settings_window, cx));
+
+        settings_window.update(cx, |settings_window, _| {
+            settings_window.settings_sync_visible = true;
+            settings_window.pages.clear();
+        });
+        cx.cx.update(|cx| {
+            cx.update_default_global::<FeatureFlagStore, _>(|_, _| {});
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            settings_window.read_with(cx, |settings_window, _| (
+                settings_window.settings_sync_visible,
+                !settings_window.pages.is_empty(),
+            )),
+            (false, true)
+        );
+    }
+
+    #[gpui::test]
+    async fn test_settings_sync_action_link_targets_existing_workspace_window(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let app_state = cx.update(|cx| {
+            register_settings(cx);
+            let app_state = AppState::test(cx);
+            AppState::set_global(app_state.clone(), cx);
+            cx.update_flags(
+                false,
+                vec![String::from(
+                    <feature_flags::SettingsSyncFeatureFlag as feature_flags::FeatureFlag>::NAME,
+                )],
+            );
+            app_state
+        });
+        let project = Project::test(app_state.fs.clone(), [], cx).await;
+        let workspace_dispatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let global_dispatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        cx.update({
+            let global_dispatched = global_dispatched.clone();
+            move |cx| {
+                cx.on_action(move |_: &zed_actions::settings_sync::OpenStatus, _| {
+                    global_dispatched.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+            }
+        });
+
+        let (multi_workspace, workspace_cx) = cx.add_window_view({
+            let workspace_dispatched = workspace_dispatched.clone();
+            move |window, cx| {
+                let workspace = cx.new(|cx| {
+                    let mut workspace =
+                        Workspace::new(None, project.clone(), app_state.clone(), window, cx);
+                    workspace.register_action({
+                        let workspace_dispatched = workspace_dispatched.clone();
+                        move |_, _: &zed_actions::settings_sync::OpenStatus, _, _| {
+                            workspace_dispatched.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    });
+                    workspace
+                });
+                MultiWorkspace::new(workspace, window, cx)
+            }
+        });
+        let workspace_window = workspace_cx.window_handle();
+        workspace_cx.update(|window, cx| window.draw(cx).clear(cx));
+        drop(multi_workspace);
+
+        let (settings_window, settings_cx) =
+            cx.add_window_view(|window, cx| SettingsWindow::new(None, window, cx));
+        settings_cx.run_until_parked();
+
+        let on_click = settings_sync_action_link_handler(&settings_window, settings_cx);
+        settings_window.update_in(settings_cx, |settings_window, window, cx| {
+            on_click(settings_window, window, cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            (
+                workspace_dispatched.load(std::sync::atomic::Ordering::SeqCst),
+                global_dispatched.load(std::sync::atomic::Ordering::SeqCst),
+                cx.update(|cx| cx.active_window()),
+            ),
+            (true, false, Some(workspace_window))
+        );
+    }
+
     fn settings_window_with_items(
         items: Vec<SettingsPageItem>,
         window: &mut Window,
@@ -7791,6 +7940,60 @@ pub mod test {
                     },
                 )))
         }
+    }
+
+    fn set_settings_sync_test_state(flag_enabled: bool, sync_enabled: bool, cx: &mut App) {
+        let flag_value = if flag_enabled { "on" } else { "off" };
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |content| {
+                content.feature_flags.get_or_insert_default().insert(
+                    String::from(
+                        <feature_flags::SettingsSyncFeatureFlag as feature_flags::FeatureFlag>::NAME,
+                    ),
+                    String::from(flag_value),
+                );
+                content.settings_sync.get_or_insert_default().enabled = Some(sync_enabled);
+            });
+        });
+    }
+
+    fn has_settings_sync_action_link(
+        settings_window: &Entity<SettingsWindow>,
+        cx: &gpui::VisualTestContext,
+    ) -> bool {
+        settings_window.read_with(cx, |settings_window, _| {
+            settings_window.pages.iter().any(|page| {
+                page.title == "General"
+                    && page.items.iter().any(|item| {
+                        matches!(
+                            item,
+                            SettingsPageItem::ActionLink(link) if link.title == "Settings Sync"
+                        )
+                    })
+            })
+        })
+    }
+
+    fn settings_sync_action_link_handler(
+        settings_window: &Entity<SettingsWindow>,
+        cx: &gpui::VisualTestContext,
+    ) -> Arc<dyn Fn(&mut SettingsWindow, &mut Window, &mut App) + Send + Sync> {
+        settings_window.read_with(cx, |settings_window, _| {
+            settings_window
+                .pages
+                .iter()
+                .find(|page| page.title == "General")
+                .unwrap()
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    SettingsPageItem::ActionLink(link) if link.title == "Settings Sync" => {
+                        Some(link.on_click.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        })
     }
 }
 

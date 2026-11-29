@@ -1,13 +1,15 @@
-use gpui::{Action as _, App};
+use feature_flags::{FeatureFlagAppExt as _, SettingsSyncFeatureFlag};
+use gpui::{Action as _, App, Focusable as _, SharedString, WindowHandle};
 use itertools::Itertools as _;
 use settings::{
     AudioInputDeviceName, AudioOutputDeviceName, EditPredictionDataCollectionChoice,
-    LanguageSettingsContent, SemanticTokens, SettingsContent,
+    LanguageSettingsContent, SemanticTokens, SettingsContent, SettingsStore,
 };
 use std::sync::{Arc, OnceLock};
 use strum::{EnumMessage, IntoDiscriminant as _, VariantArray};
 use theme::SystemAppearance;
 use ui::IntoElement;
+use workspace::MultiWorkspace;
 
 use crate::{
     ActionLink, DynamicItem, PROJECT, SettingField, SettingItem, SettingsFieldMetadata,
@@ -62,6 +64,31 @@ macro_rules! concat_sections {
     }};
 }
 
+pub(crate) fn show_settings_sync_section(cx: &App) -> bool {
+    cx.has_flag::<SettingsSyncFeatureFlag>() || settings_sync_enabled_in_user_settings(cx)
+}
+
+fn settings_sync_enabled_in_user_settings(cx: &App) -> bool {
+    cx.try_global::<SettingsStore>()
+        .and_then(|store| store.raw_user_settings())
+        .and_then(|settings| settings.content.settings_sync.as_ref())
+        .and_then(|settings_sync| settings_sync.enabled)
+        .unwrap_or(false)
+}
+
+fn open_settings_sync_in_window(target_window: WindowHandle<MultiWorkspace>, cx: &mut App) -> bool {
+    target_window
+        .update(cx, |multi_workspace, target_window, cx| {
+            target_window.activate_window();
+            let workspace_focus = multi_workspace.workspace().focus_handle(cx);
+            if !workspace_focus.contains_focused(target_window, cx) {
+                target_window.focus(&workspace_focus, cx);
+            }
+            target_window.dispatch_action(zed_actions::settings_sync::OpenStatus.boxed_clone(), cx);
+        })
+        .is_ok()
+}
+
 pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
     vec![
         general_page(cx),
@@ -83,8 +110,6 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
 }
 
 fn developer_page(cx: &App) -> SettingsPage {
-    use feature_flags::FeatureFlagAppExt as _;
-
     let mut items: Vec<SettingsPageItem> = Vec::new();
 
     // Feature flag overrides are a staff-only affordance, so only surface the section when the overrides are enabled.
@@ -537,6 +562,42 @@ fn general_page(cx: &App) -> SettingsPage {
         ]
     }
 
+    fn settings_sync_section(cx: &App) -> Vec<SettingsPageItem> {
+        if !show_settings_sync_section(cx) {
+            return Vec::new();
+        }
+        vec![
+            SettingsPageItem::SectionHeader("Settings Sync"),
+            SettingsPageItem::ActionLink(ActionLink {
+                title: SharedString::from("Settings Sync"),
+                description: Some(SharedString::from(
+                    "Sync your user settings across devices and review sync status, devices, and conflicts.",
+                )),
+                button_text: SharedString::from("Open Settings Sync"),
+                on_click: Arc::new(|settings_window, window, cx| {
+                    let dispatched =
+                        settings_window
+                            .original_window
+                            .is_some_and(|original_window| {
+                                open_settings_sync_in_window(original_window, cx)
+                            })
+                            || cx
+                                .windows()
+                                .into_iter()
+                                .filter_map(|handle| handle.downcast::<MultiWorkspace>())
+                                .any(|multi_workspace| {
+                                    open_settings_sync_in_window(multi_workspace, cx)
+                                });
+                    window.remove_window();
+                    if !dispatched {
+                        cx.dispatch_action(&zed_actions::settings_sync::OpenStatus);
+                    }
+                }),
+                files: USER,
+            }),
+        ]
+    }
+
     SettingsPage {
         title: "General",
         items: concat_sections!(
@@ -545,6 +606,7 @@ fn general_page(cx: &App) -> SettingsPage {
             security_section(),
             workspace_restoration_section(),
             scoped_settings_section(),
+            settings_sync_section(cx),
             privacy_section(),
             auto_update_section(),
             extensions_section(),
